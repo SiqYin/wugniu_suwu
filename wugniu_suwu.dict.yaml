@@ -1078,8 +1078,8 @@ import_tables:
 銥	i1
 醫	i1
 翳	i1
-以	i1
-已	i1
+以	i1		#蘇州又音
+已	i1		#蘇州又音
 伊	i1
 蛜	i1
 噫	i1
@@ -1088,6 +1088,8 @@ import_tables:
 猗	i1
 漪	i1
 黟	i1
+以	i3
+已	i3
 匽	i3
 椅	i3
 旖	i3
@@ -6523,6 +6525,7 @@ import_tables:
 鴆	tsen3
 縝	tsen3
 稹	tsen3
+黰	tsen3
 准	tsen3
 準	tsen3
 整	tsen3
