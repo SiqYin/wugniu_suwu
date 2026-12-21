@@ -141,43 +141,208 @@ local function is_code(comment)
   return true
 end
 
--- ============ 詞首字同字母異調補撇 ============
+-- ============ 全讀音展開（reverse db） ============
 -- librime 个 DistinctTranslation 會擔同詞異碼个候選按文本去脫，
--- 蠻好 me1'hau3 / me2'hau3 祇剩一碼。首字若有「字母一樣、聲調兩樣」
--- 个讀音（me1/me2），小撇就跟脫調變——迭兩種拼音文（'mehau、mehau）
--- 全部要用 reverse db 補轉來。異字母个讀音（人 zen2/gnin2）各自
--- 有各自个輸入，弗需要補。
+-- 同一個詞不管有幾套讀音編碼，到尾祇剩一碼到過濾器。
+-- 所以此地用 reverse db 攞返原字（simplifier 之前）个全部讀音，
+-- 按用戶實際敲入个字母逐字枚舉匹配个讀音組合，擔所有同輸入个
+-- 拼音文寫法全部列出（弗單是首字同字母異調，還包括 fuzz/derive
+-- 容差、u/ou 變體、後續音節个異讀）。
 local rdb = nil
 local rdb_failed = false
+local readings_cache = {}
 
-local function first_char_alt_tones(first_char, base_bare, base_tone)
-  if rdb_failed or not first_char or first_char == '' then
-    return {}
-  end
-  local ok, v = true, ''
-  if rdb then
-    ok, v = pcall(function() return rdb:lookup(first_char) end)
-  else
-    ok, rdb = pcall(ReverseDb, 'build/wugniu_suwu.reverse.bin')
-    if ok and rdb then
-      ok, v = pcall(function() return rdb:lookup(first_char) end)
+local function char_readings(ch)
+  local cached = readings_cache[ch]
+  if cached then return cached end
+  local list = {}
+  if not rdb_failed and ch and ch ~= '' then
+    local ok, v = true, ''
+    if rdb then
+      ok, v = pcall(function() return rdb:lookup(ch) end)
+    else
+      ok, rdb = pcall(ReverseDb, 'build/wugniu_suwu.reverse.bin')
+      if ok and rdb then
+        ok, v = pcall(function() return rdb:lookup(ch) end)
+      end
     end
-  end
-  if not ok or not rdb then
-    rdb_failed = true
-    return {}
-  end
-  local alts = {}
-  if v and v ~= '' then
-    for s in v:gmatch('[^ ]+') do
-      local b = s:gsub('[1-8]$', '')
-      local t = tonumber(s:match('[1-8]$') or '')
-      if b == base_bare and t and t ~= base_tone then
-        alts[#alts + 1] = t
+    if not ok or not rdb then
+      rdb_failed = true
+      log.warning('lumozy: reverse db 加載失敗，弗做全讀音展開')
+    elseif v and v ~= '' then
+      local seen = {}
+      for s in v:gmatch('[^ ]+') do
+        local b = s:gsub('[1-8]$', '')
+        local tn = tonumber(s:match('[1-8]$') or '')
+        if tn and b ~= '' and not seen[s] then
+          seen[s] = true
+          list[#list + 1] = { bare = b, tone = tn }
+        end
       end
     end
   end
-  return alts
+  readings_cache[ch] = list
+  return list
+end
+
+-- 音節个可敲拼寫集合：同 schema speller/algebra 一致（除脫簡拼 abbrev）。
+-- 按規則順序逐輪作用於當前拼寫集合（同 librime Projection::Apply）。
+local spell_cache = {}
+
+local function spellings_for(bare)
+  local cached = spell_cache[bare]
+  if cached then return cached end
+  local set = { [bare] = true }
+  local list = { bare }
+  local function apply(fn)
+    local n = #list
+    for i = 1, n do
+      local r = fn(list[i])
+      if r and r ~= '' and not set[r] then
+        set[r] = true
+        list[#list + 1] = r
+      end
+    end
+  end
+  -- fuzz/ts(h?)i/c$1i/
+  apply(function(s)
+    local r = s:gsub('tshi', 'chi'):gsub('tsi', 'ci')
+    return r ~= s and r or nil
+  end)
+  -- fuzz/^(s|z)i/$1hi/
+  apply(function(s)
+    local p = s:sub(1, 2)
+    if p == 'si' then return 'shi' .. s:sub(3) end
+    if p == 'zi' then return 'zhi' .. s:sub(3) end
+  end)
+  -- fuzz/uoe/oe/, fuzz/woe/ghoe/
+  apply(function(s) local r = s:gsub('uoe', 'oe'); return r ~= s and r or nil end)
+  apply(function(s) local r = s:gsub('woe', 'ghoe'); return r ~= s and r or nil end)
+  -- fuzz/aon/an/, fuzz/an/aon/
+  apply(function(s) local r = s:gsub('aon', 'an'); return r ~= s and r or nil end)
+  apply(function(s) local r = s:gsub('an', 'aon'); return r ~= s and r or nil end)
+  -- fuzz/ieu/eu/
+  apply(function(s) local r = s:gsub('ieu', 'eu'); return r ~= s and r or nil end)
+  -- fuzz/(?<=[szhl])iu/i/
+  apply(function(s) local r = s:gsub('([szhl])iu', '%1i'); return r ~= s and r or nil end)
+  -- fuzz/mu/mo/
+  apply(function(s) local r = s:gsub('mu', 'mo'); return r ~= s and r or nil end)
+  -- fuzz/ueq/oq/, fuzz/weq/ghoq/
+  apply(function(s) local r = s:gsub('ueq', 'oq'); return r ~= s and r or nil end)
+  apply(function(s) local r = s:gsub('weq', 'ghoq'); return r ~= s and r or nil end)
+  -- derive/u/ou/, derive/wu/ghou/
+  apply(function(s) local r = s:gsub('u', 'ou'); return r ~= s and r or nil end)
+  apply(function(s) local r = s:gsub('wu', 'ghou'); return r ~= s and r or nil end)
+  -- fuzz/ae(?=q|h)/a/
+  apply(function(s) local r = s:gsub('ae([qh])', 'a%1'); return r ~= s and r or nil end)
+  -- fuzz/(?<=[szh])yu/y/
+  apply(function(s) local r = s:gsub('([szh])yu', '%1y'); return r ~= s and r or nil end)
+  -- derive/uen/un/
+  apply(function(s) local r = s:gsub('uen', 'un'); return r ~= s and r or nil end)
+  -- derive/^(c|j|gn|[csz]h)i(?=[aoue])/$1/
+  apply(function(s)
+    for _, p in ipairs({ 'gn', 'ch', 'sh', 'zh', 'c', 'j' }) do
+      local pl = #p
+      if s:sub(1, pl) == p and s:sub(pl + 1, pl + 1) == 'i' then
+        local nxt = s:sub(pl + 2, pl + 2)
+        if nxt ~= '' and nxt:match('[aoue]') then
+          return p .. s:sub(pl + 2)
+        end
+      end
+    end
+  end)
+  -- derive/^(.+)([iu])([aeou])([euonqh])$/$1$3$2$4/
+  apply(function(s)
+    if #s >= 4 then
+      local c1 = s:sub(-3, -3)
+      local c2 = s:sub(-2, -2)
+      local c3 = s:sub(-1, -1)
+      if c1:match('[iu]') and c2:match('[aeou]') and c3:match('[euonqh]') then
+        return s:sub(1, #s - 3) .. c2 .. c1 .. c3
+      end
+    end
+  end)
+  spell_cache[bare] = list
+  return list
+end
+
+local function utf8_chars(s)
+  local out = {}
+  for _, c in utf8.codes(s) do
+    out[#out + 1] = utf8.char(c)
+  end
+  return out
+end
+
+-- 逐字枚舉所有讀音組合，要求拼寫首尾相接恰好等於敲入字母串 t。
+-- counts 為分詞後每組字數；每組首音節按調類加小撇，組間空格。
+local function expand_roms(chars, counts, t, max_results)
+  local n = #chars
+  if n == 0 then return {} end
+  local opts = {}
+  for i = 1, n do
+    local rs = char_readings(chars[i])
+    if #rs == 0 then return {} end
+    local oi = {}
+    for _, r in ipairs(rs) do
+      oi[#oi + 1] = {
+        bare = r.bare,
+        tone = r.tone,
+        spellings = spellings_for(r.bare),
+      }
+    end
+    opts[i] = oi
+  end
+  local results, seen_r = {}, {}
+  local tlen = #t
+  local nodes, node_limit = 0, 50000
+  local combo = {}
+  local function emit()
+    local parts = {}
+    local start_i = 1
+    for g = 1, #counts do
+      local cnt = counts[g]
+      local forms = {}
+      for j = 1, cnt do
+        local idx = start_i + j - 1
+        local c = combo[idx]
+        local f = c.bare
+        if VARIANT[c.bare] == c.spelling then f = c.spelling end
+        forms[j] = f
+      end
+      parts[#parts + 1] = word_from_forms(forms, combo[start_i].tone)
+      start_i = start_i + cnt
+    end
+    local r = table.concat(parts, ' ')
+    if not seen_r[r] then
+      seen_r[r] = true
+      results[#results + 1] = r
+    end
+  end
+  local function dfs(i, pos)
+    if #results >= max_results or nodes >= node_limit then return end
+    nodes = nodes + 1
+    if i > n then
+      if pos == tlen + 1 then emit() end
+      return
+    end
+    local oi = opts[i]
+    for ri = 1, #oi do
+      local r = oi[ri]
+      local sp = r.spellings
+      for si = 1, #sp do
+        local s = sp[si]
+        local sl = #s
+        if pos + sl - 1 <= tlen and t:sub(pos, pos + sl - 1) == s then
+          combo[i] = { bare = r.bare, tone = r.tone, spelling = s }
+          dfs(i + 1, pos + sl)
+          if #results >= max_results or nodes >= node_limit then return end
+        end
+      end
+    end
+  end
+  dfs(1, 1)
+  return results
 end
 
 -- ============ 大小寫還原 ============
@@ -364,7 +529,7 @@ function M.case_processor(key, env)
   end
 
   local kc = key.keycode
-  log.info('lumozy enter v1.12.9 kc=' .. kc .. ' inp=[' .. inp ..
+  log.info('lumozy enter v1.13.0 kc=' .. kc .. ' inp=[' .. inp ..
     '] cap=' .. tostring(cap_next))
 
   -- 句末檢測：. ! ?、回車 → 下一詞首字母大寫
@@ -653,18 +818,44 @@ function M.romazy_filter(input, env)
       end
       local rom = #groups > 0 and rom_of(groups) or nil
 
-      -- 首字同字母異調：補出帶弗同小撇个變體行
+      -- 全讀音展開：用 simplifier 之前个原字查 reverse db，
+      -- 按敲入字母枚舉全部匹配个讀音組合，列出所有拼法。
       local roms = {}
       if rom then
         roms[#roms + 1] = rom
-        local h0 = hanzi ~= '' and
-          hanzi:sub(1, utf8.offset(hanzi, 2) - 1) or ''
-        for _, t2 in ipairs(first_char_alt_tones(h0, bare[1], tone[1])) do
-          local g2 = {}
-          for i, g in ipairs(groups) do g2[i] = g end
-          g2[1] = { forms = groups[1].forms, tone = t2 }
-          local r2 = rom_of(g2)
-          if r2 and r2 ~= rom then roms[#roms + 1] = r2 end
+        local orig_text = hanzi
+        if target and target ~= cand then
+          local ok_t, gt = pcall(function() return target.text end)
+          if ok_t and gt and gt ~= '' then orig_text = gt end
+        end
+        local chars = utf8_chars(orig_text or '')
+        local aligned = (#chars == #syls and #chars > 0)
+        if aligned then
+          local total = 0
+          for _, n in ipairs(counts) do total = total + n end
+          local use_counts = (total == #chars) and counts or { #chars }
+          local have = { [rom] = true }
+          for _, r in ipairs(expand_roms(chars, use_counts, t, 64)) do
+            if r ~= '' and not have[r] then
+              have[r] = true
+              roms[#roms + 1] = r
+            end
+          end
+          -- 簡拼等弗係完整拼寫个輸入：照舊按首字補異調
+          if #roms == 1 then
+            for _, rd in ipairs(char_readings(chars[1])) do
+              if rd.bare == bare[1] and rd.tone ~= tone[1] then
+                local g2 = {}
+                for i, g in ipairs(groups) do g2[i] = g end
+                g2[1] = { forms = groups[1].forms, tone = rd.tone }
+                local r2 = rom_of(g2)
+                if r2 and not have[r2] then
+                  have[r2] = true
+                  roms[#roms + 1] = r2
+                end
+              end
+            end
+          end
         end
       end
 
