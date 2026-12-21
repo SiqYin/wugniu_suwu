@@ -152,31 +152,66 @@ local rdb = nil
 local rdb_failed = false
 local readings_cache = {}
 
+-- librime-lua 个 ReverseDb(file) 净照 user_data_dir 解析相对路径；
+-- 安卓预编译免部署辰光 reverse.bin 摆拉 shared_data_dir/build 下，
+-- 所以此地按候选路径逐个试：shared_data_dir/build 优先，再到
+-- user_data_dir/build，并用一只必有个字验证真个读得着。
+local function open_rdb()
+  if rdb then return rdb end
+  if rdb_failed then return nil end
+  local paths, seen_p = {}, {}
+  local function add(p)
+    if p and p ~= '' and not seen_p[p] then
+      seen_p[p] = true
+      paths[#paths + 1] = p
+    end
+  end
+  if type(rime_api) == 'table' then
+    local ok_s, sd = pcall(function() return rime_api.get_shared_data_dir() end)
+    if ok_s and sd and sd ~= '' then
+      add(sd .. '/build/wugniu_suwu.reverse.bin')
+    end
+  end
+  add('build/wugniu_suwu.reverse.bin')
+  if type(rime_api) == 'table' then
+    local ok_u, ud = pcall(function() return rime_api.get_user_data_dir() end)
+    if ok_u and ud and ud ~= '' then
+      add(ud .. '/build/wugniu_suwu.reverse.bin')
+    end
+  end
+  for _, p in ipairs(paths) do
+    local ok, db = pcall(ReverseDb, p)
+    if ok and db then
+      local ok_l, probe = pcall(function() return db:lookup('一') end)
+      if ok_l and probe and probe ~= '' then
+        rdb = db
+        return rdb
+      end
+    end
+  end
+  rdb_failed = true
+  log.warning('lumozy: reverse db 加載失敗，弗做全讀音展開 [' ..
+    table.concat(paths, '; ') .. ']')
+  return nil
+end
+
 local function char_readings(ch)
   local cached = readings_cache[ch]
   if cached then return cached end
   local list = {}
-  if not rdb_failed and ch and ch ~= '' then
-    local ok, v = true, ''
-    if rdb then
-      ok, v = pcall(function() return rdb:lookup(ch) end)
-    else
-      ok, rdb = pcall(ReverseDb, 'build/wugniu_suwu.reverse.bin')
-      if ok and rdb then
-        ok, v = pcall(function() return rdb:lookup(ch) end)
-      end
-    end
-    if not ok or not rdb then
-      rdb_failed = true
-      log.warning('lumozy: reverse db 加載失敗，弗做全讀音展開')
-    elseif v and v ~= '' then
-      local seen = {}
-      for s in v:gmatch('[^ ]+') do
-        local b = s:gsub('[1-8]$', '')
-        local tn = tonumber(s:match('[1-8]$') or '')
-        if tn and b ~= '' and not seen[s] then
-          seen[s] = true
-          list[#list + 1] = { bare = b, tone = tn }
+  if ch and ch ~= '' then
+    local db = open_rdb()
+    if db then
+      local ok, v = pcall(function() return db:lookup(ch) end)
+      if ok and v and v ~= '' then
+        local seen = {}
+        for s in v:gmatch('[^ ]+') do
+          local b = s:gsub('[1-8]$', '')
+          local tn = tonumber(s:match('[1-8]$') or '')
+          if tn and b ~= '' and not seen[s] then
+            seen[s] = true
+            list[#list + 1] = { bare = b, tone = tn }
+          end
         end
       end
     end
